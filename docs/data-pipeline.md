@@ -21,11 +21,12 @@ around it, [dashboard-data.md](dashboard-data.md) the numbers that come out.
 ## Chains
 
 Aave v4 is live on four chains. Each is an entry in [registry/chains.toml](../registry/chains.toml),
-not code: chain id, block time, the seed Hubs with their first block, and `settle_tag`.
+not code: chain id, block time, the seed Hubs with their first block, and `settle_tag`. The seed is
+not the list of Hubs: the fetcher finds new ones by itself ([Hub discovery](#hub-discovery)).
 
 | Chain | Id | Block time | Hubs | Spokes found | `settle_tag` | Behind the head |
 |---|---|---|---|---|---|---|
-| Ethereum | 1 | 12s | Core, Plus, Prime, Global Dollar | 55 | `finalized` | about 65 blocks, 13 min |
+| Ethereum | 1 | 12s | Core, Plus, Prime, Global Dollar; found: Sentora and one with no name | 59 | `finalized` | about 65 blocks, 13 min |
 | Base | 8453 | 2s | Equities | 3 | `safe` | about 350 blocks, 12 min |
 | Avalanche | 43114 | 1 to 2s | Core | 12 | `finalized` | about 7 blocks, seconds |
 | Arc | 5042 | 0.5s | Core | 8 | `finalized` | 0 blocks |
@@ -124,6 +125,84 @@ costs nothing.
 
 State calls are made at the blocks the scheduler rules below select, as the range is walked.
 
+### Hub discovery
+
+The Hub list is not static either. The Hubs in `registry/chains.toml` are a seed: they are watched
+from the first block at no extra request and carry their names. **`meta.hubs` is the list**: the
+seed (`load-registry`) plus every Hub admitted since. Every stage builds its registry from it
+(`ClickHouse::world` in `fetch.rs`: the seed in the binary, `meta.hubs`, then the stored events),
+and the API reads the same table, so a Hub that is admitted flows through logs, calls, the
+processor, the latest tables, the rollups, the tip and the API with no further step.
+
+- **Announcement.** A Hub announces itself: it emits `AddAsset(assetId, underlying, decimals)`.
+  For every range it walks, the fetcher sends a second `eth_getLogs` with that topic and no
+  address. An emitter that is not in `meta.hubs` is a candidate. The tip does the same on every
+  poll, so a new Hub is seen in the poll that holds its first `AddAsset`.
+- **Admission** (`admission` in `hubs.rs`, the one place the rule lives). Anyone can deploy the
+  open-source Hub, so a candidate is synced only if
+  1. its `authority()` is the authority of a Hub already synced on that chain, or
+  2. Aave's app API lists its address as a Hub
+     (`POST https://api.aave.com/internal/v4/graphql`, query `hubs` and `spokes` by chain id:
+     `name address chain{chainId}`; the request carries that query and nothing else).
+
+  `HUB_ADMIT=all` in the fetcher's environment admits every candidate; anything else is the rule
+  above. The authority of a Hub admitted by rule 2 counts for rule 1 from then on.
+  `shortcut: authority() is the candidate's own answer, so a contract written to imitate a Hub can claim Aave's access manager and be admitted; compare its implementation code with a synced Hub's before the site is a target worth that effort.`
+- **Every decision is recorded** in `meta.hub_candidates` (`chain_id, address, first_block,
+  authority, admitted, reason`) and logged once, when it is made or when it changes. A candidate
+  that is not admitted is not synced and is in no table the API reads. Every ten minutes the
+  fetcher looks at those again (Aave may list a Hub after it is created). The API not answering
+  admits nothing and removes nothing.
+- **An admitted Hub** gets a row in `meta.hubs`: its name from Aave's API when listed, else empty
+  (a name is never made up), `first_block` the block of its first `AddAsset`. The walk does not
+  store the range that holds that `AddAsset`: it fetches the Hub's logs from the chain's
+  `start_block` up to the cursor (the proxy is deployed before it lists an asset), adds it to the
+  watch list and walks the range again. So the Hub is complete from its first block, and its
+  Spokes follow through [Spoke discovery](#spoke-discovery).
+- **Late contracts.** Logs fetched "up to the cursor" for a contract found late (a Hub's
+  deployment, a Spoke configured before its Hub announced it, a Hub admitted on a second look)
+  land behind the `calls` and `core` cursors. They are not lost: the fetcher marks the contract in
+  `meta.cursor` (`late:{address}`, the block its logs are stored up to); the calls stage then plans
+  and reads the views those logs call for, with the same `plan` as its walk (`late-calls:{address}`),
+  and the processor decodes the logs and calls of every late contract from the start block with
+  the same `process_block` (`late-core:{address}`). Each mark is written before the cursor of its stage
+  passes the range that announced the contract, and each stage rebuilds its registry after a late
+  pass; the tip rebuilds its own when a `late-core` mark changes and tells the processor's tip
+  (`registry` on `raw:{chain_id}`). Rows are keyed on the block, so a late pass and the walk
+  writing the same block is harmless.
+- **Names and Spoke rows.** The same ten-minute task (`refresh` in `hubs.rs`) gives every Spoke a
+  synced Hub announced a row in `meta.spokes` (kind from the Spoke's own events, name empty) and
+  fills the empty names of `meta.hubs` and `meta.spokes` from Aave's API. A name that is set is
+  never changed, so the names of `registry/*.toml` win. When the API does not answer nothing
+  changes; it is logged once per streak of failures.
+- **Hubs created before this existed** are synced by the same code, in two ways. The fetcher, on
+  start, scans the blocks no walk has scanned (cursor `hubscan`; from `start_block` the first
+  time), admits what it finds and fetches their logs as late contracts. And
+  `aave-watch-indexer backfill-hubs [chain_id [upto_block]]` does the whole of it in its own
+  process, without a restart of anything: the scan, the logs of the admitted Hubs and of what they
+  announce, their calls, their rows, their names. It needs the fetcher's environment
+  (`systemd-run --unit aave-watch-backfill-hubs --property=EnvironmentFile=/etc/aave-watch/fetch.env
+  /usr/local/bin/aave-watch-indexer backfill-hubs`) and goes up to the `core` cursor, behind which
+  the running stages read nothing again. Every step is marked, so it can be stopped and run again;
+  with nothing to do it ends in seconds. It does not go on watching: the Hubs' blocks after it are
+  fetched by the fetcher's next start (it must be a binary that has Hub discovery). Run
+  `infra/clickhouse/rollup_backfill.sh` after it.
+- **Run on 2026-11-19**, all four chains from their `start_block`: nine contracts on Ethereum had
+  emitted `AddAsset`, none but the seed on Base, Avalanche and Arc. Admitted: Sentora
+  `0xd138fcb0e8c52fdbb2ac4573fa4d8925cf11e9c2` (listed by Aave; 8 assets, 4 Spokes) and
+  `0xad0fd800cbaf41a4ced1bea3a4f90aa18cfbc49d` (the authority of Core; 5 assets, only the Treasury
+  Spoke, nothing supplied, no name). Not admitted: `0xc2349a62…`, `0xd873d9ff…`, `0xb56a21be…`.
+  Sentora at block 26,446,298: 156.55M USD supplied and 60.14M borrowed, against 156.57M and
+  60.14M from Aave's API minutes later.
+- **How a backfilled Hub differs from a seeded one.** Events, state at event blocks and hourly,
+  prices and per-user reads at event blocks are the same reads, planned by the same code. Three
+  things differ: the hourly reads fall on the blocks of the Hub's own quiet hours, not on the
+  chain-wide ones; `latestRoundData` (price source update time) is not read for the backfilled
+  blocks; and its accounts have no `daily` readings ([Wallet history](#wallet-history)), so a
+  wallet's chart on its Spokes moves at events only until the tier readings begin with the
+  fetcher's next start. A Hub asset's price is the median over the late Spokes only; an already
+  synced Spoke that lists a reserve on the late Hub is not in that median for the backfilled blocks.
+
 ### Spoke discovery
 
 The Spoke list is not static. `registry/spokes.toml` is a seed: it saves requests and carries the
@@ -133,8 +212,13 @@ names and kinds, but the fetcher does not depend on it.
   that is not watched, that range is not stored. The fetcher reads the Spoke's `ORACLE()`, fetches
   the logs of both addresses from the chain's `start_block` up to the cursor (a Spoke is deployed
   and configured before a Hub announces it), adds them to the watch list and walks the range again.
-- On start the watch list is the Hubs, the seed, and every Spoke named by an `AddSpoke` log already
-  in `raw.logs`. Nothing else is persisted.
+  Those earlier logs are behind the cursors: they reach `raw.calls` and `core` as a late contract
+  (see [Hub discovery](#hub-discovery)).
+- On start the watch list is the Hubs (`meta.hubs`), the seed, and every contract named by the
+  events already in `raw.logs`. A contract outside the seed whose logs were stored by another
+  process (the backfill) has no `watch:` mark: its logs since then are fetched before the walk
+  goes on.
+- A discovered Spoke gets its `meta.spokes` row from the ten-minute task, so `/v1/spokes` lists it.
 - Checked 2026-11-18 on Arc: a run with the seed ignored (`FETCH_NO_SEED=1`) found all 8 Spokes
   and stored the same 56,683 logs, by checksum, as the seeded run.
 
@@ -198,17 +282,25 @@ the stream's retention it goes back to ClickHouse the same way.
 
 | Piece | Code | What it does |
 |---|---|---|
-| Logs, settled | `fetch.rs` | `catching_up` for logs with Spoke discovery; keeps walking as the settle tag advances |
-| Calls, settled | `calls.rs` | walks from the `calls` cursor to the `raw` cursor over the stored logs, plans the views of each block (`model.rs`) and stores one multicall per block in `raw.calls` |
+| Logs, settled | `fetch.rs` | `catching_up` for logs with Hub and Spoke discovery; keeps walking as the settle tag advances |
+| Hub discovery | `hubs.rs`, `0012_hub_candidates.sql` | the admission rule, `meta.hubs` and `meta.hub_candidates`, the ten-minute task (names, Spoke rows, candidates again), and `indexer backfill-hubs`, run once on 2026-11-19; see [Hub discovery](#hub-discovery) |
+| Calls, settled | `calls.rs` | walks from the `calls` cursor to the `raw` cursor over the stored logs, plans the views of each block (`model.rs`) and stores one multicall per block in `raw.calls`; `late` does the same for contracts found behind the cursor |
 | Tip | `tip.rs` | `live`: follows the head and appends unsettled batches to `raw:{chain_id}`; owns the health factor tiers (`due:{chain_id}`) |
-| Processor, settled | `process.rs` | `raw.*` to `core.*` and `meta.assets`, `meta.reserves`, `meta.tokens`, from the `core` cursor to the `calls` cursor |
+| Processor, settled | `process.rs` | `raw.*` to `core.*` and `meta.assets`, `meta.reserves`, `meta.tokens`, from the `core` cursor to the `calls` cursor; `late` decodes contracts found behind the cursor |
 | Aave v3 totals | `v3.rs` | hourly supplied and borrowed of every v3 market on 21 chains, into `raw.v3_calls`; see [Aave v3 totals](#aave-v3-totals) |
+| Wallet history | `daily.rs`, `0011_user_account_hourly.sql` | `indexer daily`, run once: one reading a day of every open account for the days before the tier readings; `core.user_account_hourly` for the charts; see [Wallet history](#wallet-history) |
 | Processor, tip | `live.rs` | `raw:{chain_id}` to the latest-state keys, the rankings and the `feed`, `state`, `risk`, `chain` streams |
 
 Where the code is simpler than the design above, on purpose:
 
 - `shortcut: three cursors, not two.` Calls were added after the logs were backfilled, so they
   have their own cursor (`calls`). "Complete up to here" for the processor is the `calls` cursor.
+- `shortcut: a late pass decodes with the prices of the late contracts only, and always from the start block.`
+  Right while late contracts are a new Hub with its own Spokes, or one Spoke; give it the
+  chain's prices if an old Spoke's reserve on a late Hub ever matters.
+- The tip learns a Spoke that was configured before its Hub announced it only once that Spoke is
+  settled and decoded (a late pass), about the chain's settle lag after the `AddSpoke`. Until then
+  the Spoke's unsettled events are in the feed without reads of its reserves.
 - `shortcut: the head is polled over HTTP every TIP_INTERVAL_MS (3s, or the block time if longer), not pushed over a WebSocket.`
   Logs of the blocks since the last poll come from one `eth_getLogs`; state is read once per poll,
   at the head, so an event is priced with a reading up to one interval old. Move to
@@ -243,6 +335,7 @@ What a node is asked for, so the cost can be counted in one place:
 | Request | `catching_up` | `live` |
 |---|---|---|
 | Logs | one `eth_getLogs` per range, all addresses | none: pushed by the `logs` subscription |
+| Hub candidates | one `eth_getLogs` per range, the `AddAsset` topic and no address | one per poll, the same filter |
 | Headers | none if the node returns `blockTimestamp` on logs (Ethereum, Base and Arc on QuickNode do; Avalanche does not); else one batched `eth_getBlockByNumber` for blocks that have rows | none: pushed by `newHeads` |
 | State | one multicall `eth_call` per block that had an event, plus the hourly heartbeat | at most one multicall `eth_call` per block |
 | Settled tag | one read per round | one read per interval |
@@ -273,7 +366,8 @@ a result) using the same `crates/protocol` code as the parser. It does not write
 
 Tier reads are not replayed in `catching_up`: the tier depends on the previous reading, so history
 would have to be walked one block at a time on an archive node. Historical health factor exists at
-the blocks where the user had an event.
+the blocks where the user had an event, and once a day from `indexer daily`
+([Wallet history](#wallet-history)).
 
 The schedule state (who is due when) lives in a Dragonfly sorted set, so a restart resumes it; the
 switch to `live` builds it. Timers are tokio intervals keyed on block numbers, not wall-clock
@@ -318,22 +412,75 @@ Read so v4 can be compared with v3 (the Adoption page). Totals only: no position
   `getATokenTotalSupply`, `getTotalDebt`, `getAssetPrice` and the token's `decimals`, plus the
   oracle's `BASE_CURRENCY_UNIT`.
 - **When.** One reading per hour for the last 7 days and one per day (00:00 UTC) back to
-  2026-03-24, the first v4 day. The block is found by time: any block in the hour's first 20
+  2022-03-16, the day v3 went live on its first chains. A chain or market that did not exist yet
+  on a day answers nothing and has no row for it. The block is found by time: any block in the hour's first 20
   minutes. An hour is read once it is 30 minutes old.
   `shortcut: the settle tag is not used for v3; a reorg deeper than 30 minutes would leave a stale reading.`
 - **Stored** as returned in `raw.v3_calls` (`chain_id, market, block_number, block_time, target,
   selector, args, ok, result`). A row with `market = ''` marks the hour as done for the chain; the
   task reads every due hour that has no marker, newest first, so a restart or a new chain
-  backfills by itself.
+  backfills by itself. A pass stops at the first hour the chain has no block for: nothing older
+  can exist, and those hours get no marker.
 - **Decoded** in SQL by the view `core.v3_reserve_state` (one row per reserve per reading:
   `supplied, borrowed, price, supplied_usd, borrowed_usd`). Every answer it uses is one uint256.
+- **Old zkSync Era blocks** cannot run the multicall (the chain could not run EVM bytecode yet).
+  When a multicall fails for a reason other than missing state, the same calls go as one batch of
+  plain `eth_call`s at that block. A call that reverts is stored as failed; any other failure
+  fails the reading, which is tried again a minute later.
 - **Gaps.** When a node no longer has a block's state the market is skipped for that hour and the
-  hour is still marked done. The provider keeps only recent state on Monad and MegaETH, so their
-  v3 history starts later than the others. Harmony and Fantom (frozen, nothing supplied) and
+  hour is still marked done. The provider keeps only recent state on Monad and MegaETH, so those
+  two are read from their public nodes, which have it. To read such hours again from another node,
+  delete their markers. Harmony and Fantom (frozen, nothing supplied) and
   Aptos (not EVM) are not read.
 - **Not the same as DefiLlama's TVL:** every reserve and every supplier is counted; DefiLlama
   leaves out some tokens and Ethena's backing wallets, and lists the Ink market as a separate
   protocol. Borrowed matches it within 1% per chain (2026-11-18).
+
+## Wallet history
+
+A wallet page charts collateral (USD), debt (USD) and health factor of one wallet over time, per
+Spoke, from its first position until now.
+
+- **Readings.** `core.user_account_state` has three kinds, told apart by `reason`: `event` (the
+  blocks where the wallet had an event, since each chain's start), `tier` (the live schedule,
+  hourly or faster for every account with a position, since 2026-11-18) and `daily` (below).
+  Before the tier readings a wallet's health factor moved with prices between its events; the
+  daily readings fill that in.
+- **`indexer daily`** (`daily.rs`) reads, for each chain and each 00:00 UTC, `getUserAccountData`
+  and `getUserLastRiskPremium` for every account open on that day, at one block of the day's first
+  20 minutes (found by time, as for v3), through multicalls of `FETCH_MULTICALL` calls,
+  `FETCH_PARALLEL` at a time. The answers go to `raw.calls` with `reason = daily`; the same code as
+  the processor decodes them and the command writes the rows to `core.user_account_state` itself,
+  because the processor's cursor is long past those blocks. A reparse finds the answers in
+  `raw.calls` and writes the same rows. Per-reserve positions are not read: an account row needs
+  only these two views, so `user_reserve_state` keeps event and tier readings only.
+- **Open on a day** means: the account's last reading before that midnight (any `reason`) shows
+  collateral value or debt above zero. So an account is read from the day after its first event
+  until a reading shows neither. An account that only supplies with collateral switched off has
+  zero collateral value and zero debt at every reading and is not read daily; its chart is flat at
+  zero either way.
+- **Which days.** From the midnight after the chain's first account reading to the midnight of the
+  day its tier readings began (2026-11-18). After that the tier schedule reads every account at
+  least hourly, so nothing daily runs going forward.
+- **Run and re-run.** It is a one-off command, not a stage, and needs only the fetcher's
+  environment (`RPC_HTTP_{chain_id}`, an archive node):
+  `aave-watch-indexer daily [chain_id [from to]]`, dates as `YYYY-MM-DD`, both inclusive; with no
+  arguments every chain and every day. A day that is done is recorded in `meta.cursor`
+  (`stream = 'daily:{unix time of the midnight}'`, `block_number` the block read) and skipped by the
+  next run, so the command can be stopped and started at will; rows are keyed on the block, so a
+  day read twice replaces itself. A failed day is retried every minute. When the node no longer has
+  a block's state the day is marked done with `block_number = 0` and nothing is written; a day
+  with no open account is marked the same way. To read days again (another node, or after a
+  reparse changed which accounts were open), delete their `daily:` rows from `meta.cursor`.
+- **`core.user_account_hourly`** (`0011_user_account_hourly.sql`): the last reading of each hour
+  per account: `chain_id, spoke, user, hour, block_number, block_time, health_factor,
+  collateral_usd, debt_usd, risk_premium`, ordered by `(chain_id, user, spoke, hour)` so one
+  wallet is one short range. A `ReplacingMergeTree(block_number)` fed by an ordinary materialized
+  view, like the `*_latest` tables: the newest block of the hour wins, a row written twice changes
+  nothing, and old rows from `indexer daily` reach it as they are written. Read with `FINAL`.
+  `rollup_backfill.sh` refills it from `core.user_account_state`.
+  No daily rollup: eight months of hours for a wallet in ten Spokes is 41,000 rows and answers in
+  under half a second (2026-11-19).
 
 ## Prices
 
@@ -359,13 +506,15 @@ Each Spoke has one `AaveOracle`. Each reserve has a source that answers `latestA
 | Data | Source | Stored in |
 |---|---|---|
 | `symbol`, `name`, `decimals` | the token contract, one multicall when first seen | `meta.tokens` |
-| Hub, Spoke display names | not on chain (a Hub has no name field) | `registry/chains.toml` (Hubs, done); a Spoke names file there, to add |
+| Hub, Spoke display names | not on chain (a Hub has no name field) | `registry/chains.toml` and `registry/spokes.toml` for the seed; for a discovered Hub or Spoke, the name Aave's API gives it, filled into `meta.hubs` / `meta.spokes` every ten minutes; empty until then |
 | Logo | not on chain | `apps/web/public/tokens/{chain_id}/{address}.svg` in this repo, served by the Worker |
 | Canonical asset (USDC on four chains is one asset) | our mapping | `registry/assets.toml` |
 | Address labels (liquidators, treasuries) | our list | `registry/labels.toml` |
 
 Logos and names are files we keep, loaded into ClickHouse at start-up. That is curation, not a
-runtime dependency: no request leaves the server to render a page. A token with no entry shows its
+runtime dependency: no request leaves the server to render a page. The one request that does leave
+is the fetcher's, every ten minutes, to Aave's API for names and for the admission of new Hubs
+([Hub discovery](#hub-discovery)); no number comes from it, and when it fails nothing changes. A token with no entry shows its
 on-chain symbol and a generic mark. `symbol()` that returns `bytes32` is handled at decode.
 
 ## ClickHouse
@@ -415,7 +564,7 @@ CREATE TABLE raw.calls (
   target LowCardinality(String), selector LowCardinality(String),
   args String,                        -- calldata after the selector
   ok UInt8, result String CODEC(ZSTD(3)),
-  reason LowCardinality(String),      -- why it was read: event, heartbeat, tier, meta
+  reason LowCardinality(String),      -- why it was read: event, heartbeat, tier, meta, daily
   inserted_at DateTime DEFAULT now()
 ) ENGINE = ReplacingMergeTree(inserted_at)
 PARTITION BY (chain_id, toYYYYMM(block_time))
@@ -501,7 +650,8 @@ re-runs the same `SELECT` once without the time filter.
 
 Rollups: `events_hourly`, `events_daily`, `hub_asset_hourly` (last state per hour, for supply,
 debt, usage and rate charts), `hub_spoke_hourly`, `reserve_hourly`, `liquidations_daily`. More are
-added when a panel needs one, not before.
+added when a panel needs one, not before. `user_account_hourly` is the one rollup that is not
+refreshable: see [Wallet history](#wallet-history).
 
 Two plain views compute at read time (`0009_derived.sql`): `core.liquidations`, one row per
 `LiquidationCall` with debt, collateral seized, bonus and protocol fee in USD; and
@@ -512,13 +662,14 @@ Two plain views compute at read time (`0009_derived.sql`): `core.liquidations`, 
 | Table | Key | Content |
 |---|---|---|
 | `chains` | `chain_id` | name, block time, settle tag, explorer URL |
-| `hubs`, `spokes` | `chain_id, address` | name, kind (spoke, treasury, tokenization, babylon), first block, oracle |
+| `hubs`, `spokes` | `chain_id, address` | name, kind (spoke, treasury, tokenization, babylon), first block, oracle. The list of what is synced: the seed plus what was discovered. A discovered Hub's first block is that of its first `AddAsset`; a discovered Spoke's is 0, like the seed's |
+| `hub_candidates` | `chain_id, address` | every contract outside the seed seen to emit `AddAsset`: first block, `authority()`, `admitted`, the reason. Not read by the API |
 | `assets` | `chain_id, hub, asset_id` | underlying token, decimals, first block |
 | `reserves` | `chain_id, spoke, reserve_id` | hub, asset_id, token, first block |
 | `tokens` | `chain_id, address` | symbol, name, decimals, canonical asset, logo path |
 | `price_sources` | `chain_id, spoke, reserve_id` | feed address, feed kind, decimals, since block |
 | `labels` | `chain_id, address` | label, category |
-| `cursor` | `chain_id, stream` | last complete settled block and hash. Three streams: `raw` (fetcher, logs), `calls` (fetcher, view calls) and `core` (processor) |
+| `cursor` | `chain_id, stream` | last complete settled block and hash. Three streams: `raw` (fetcher, logs), `calls` (fetcher, view calls) and `core` (processor). Also `hubscan` (blocks searched for Hub candidates) and the "done" marks `watch:{address}` (the walk has this contract), `late:{address}`, `late-calls:{address}`, `late-core:{address}` (a contract found behind the cursor: logs, calls and rows done up to that block; see Hub discovery) and `daily:{unix time}` (wallet history) |
 | `parser_runs` | `chain_id, parser_version, range` | when a reparse ran and over what |
 
 All `ReplacingMergeTree`. `tokens`, `hubs`, `spokes`, `reserves` and `labels` are also exposed as
@@ -534,7 +685,7 @@ ClickHouse dictionaries, so queries use `dictGet` for names instead of joins.
 | Supply, debt, rate over time | `hub_asset_hourly`, `reserve_hourly` |
 | Hub-to-Spoke map and caps now | `hub_spoke_state_latest` |
 | HF distribution, top positions | `user_account_latest` |
-| History of one position | `user_account_state` prefix `(chain_id, spoke, user)` |
+| History of one wallet | `user_account_hourly` prefix `(chain_id, user)` |
 | Price shock | `user_reserve_latest` joined to `prices_latest` and reserve config |
 | Config timeline | `core.events` where `name` is a config event, `by_place` |
 | Anything "right now" | Dragonfly first (below) |
@@ -567,7 +718,7 @@ whole. Names are defined once, in `crates/protocol/src/keys.rs`.
 | `state:{chain_id}` | one changed state row: hub asset, hub × spoke, reserve, price | 1 hour |
 | `risk:{chain_id}` | a position crossing a health band, or a liquidation | 1 hour |
 | `chain:{chain_id}` | `head`, `settled`, `reorg` | 1 hour |
-| `raw:{chain_id}` | one batch of unsettled blocks as fetched: the head's header, the logs since the last batch, the call results at the head. Written by the fetcher, read by the processor (its place is `tipcursor:{chain_id}`), not relayed to browsers | 1 hour |
+| `raw:{chain_id}` | one batch of unsettled blocks as fetched: the head's header, the logs since the last batch, the call results at the head, and `hubs`, the Hubs admitted in this batch. Also `registry`: contracts were decoded behind the cursor, start again from settled state. Written by the fetcher, read by the processor (its place is `tipcursor:{chain_id}`), not relayed to browsers | 1 hour |
 
 Every entry is one JSON field with the same envelope:
 
@@ -643,6 +794,7 @@ Worker; D1 is the smaller step, since those reads come from the edge anyway.
 | Addition | What it needs | New backfill? |
 |---|---|---|
 | A new chain | a config entry and its registry files | that chain only |
+| A new Hub | nothing: found at its first `AddAsset` and admitted by rule; a name once Aave's API has one, or a seed entry | no |
 | A new event or a renamed field | parser change, `reparse` | no |
 | A new derived metric | a rollup or a column, `reparse` | no |
 | A new view call | scheduler rule, parser | yes, calls only, from an archive node |
@@ -653,7 +805,7 @@ Worker; D1 is the smaller step, since those reads come from the edge anyway.
 | Alerts | a consumer of `risk:{chain_id}` and `state:{chain_id}` | no |
 | User accounts, saved views | D1 or Postgres (above) | no |
 
-To make the "no" answers true, the watch list for `raw.logs` from day one is every Hub, every Spoke
+To make the "no" answers true, the watch list for `raw.logs` from day one is every admitted Hub, every Spoke
 of every kind, every Spoke's `AaveOracle`, every interest rate strategy and the access manager, with
 every log kept, including events the parser does not know yet. Oracles are in
 `registry/spokes.toml`; strategies and the access manager are read from the Hubs (`getAssetConfig`,
